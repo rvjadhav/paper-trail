@@ -2583,7 +2583,10 @@ def extract_canon_equity_shares(
 ) -> dict[str, float]:
     out: dict[str, float] = {}
     for r in rows:
-        if r.get("secType") != "EQUITY" or float(r.get("valueUsd", 0.0)) <= 0:
+        if r.get("secType") != "EQUITY" or float(r.get("valueUsd") or 0.0) <= 0:
+            continue
+        sh = float(r.get("shares") or 0.0)
+        if not math.isfinite(sh) or sh <= 0:
             continue
         meta = cusip_meta.get(r["cusip"], {})
         raw_t = meta.get("ticker") or ""
@@ -2592,7 +2595,7 @@ def extract_canon_equity_shares(
         t = DUAL_CLASS_CANONICAL.get(raw_t, raw_t)
         if _is_excluded_etf_entry(t, meta, excluded_etfs):
             continue
-        out[t] = out.get(t, 0.0) + float(r.get("shares", 0.0))
+        out[t] = out.get(t, 0.0) + sh
     return out
 
 
@@ -3025,10 +3028,14 @@ def compute_stock_thesis_persistence(
             for t in set(prev_sh.keys()) | set(curr_sh.keys()):
                 psh_raw = prev_sh.get(t, 0.0)
                 csh = curr_sh.get(t, 0.0)
+                if psh_raw <= 0 and csh <= 0:
+                    continue
                 psh = psh_raw
                 if psh_raw > 0 and csh > 0 and splits_map and not t.startswith("CUSIP:"):
                     sp_fac, _ = split_factor_between(t, prev_rd, curr_rd, splits_map)
                     psh = psh_raw * sp_fac
+                if psh <= 0 and csh <= 0:
+                    continue
                 if psh <= 0 and csh > 0:
                     side = 1
                 elif psh > 0 and csh <= 0:
