@@ -1144,6 +1144,31 @@ class TestConvictionMatrixAndPersistence(unittest.TestCase):
         self.assertEqual(res["INTC"]["consecutiveNetBuyQuarters"], 0)
         self.assertEqual(res["INTC"]["direction"], "DISTRIBUTION")
 
+    def test_thesis_persistence_ignores_zero_share_rows(self) -> None:
+        cusip_meta = {
+            "C_ZERO": {"ticker": "ZERO", "name": "Zero Share Corp", "sector": "Technology", "industry": "Software", "isTechTmt": True},
+            "C_META": {"ticker": "META", "name": "Meta", "sector": "Communication Services", "industry": "Internet Content", "isTechTmt": True},
+        }
+        # Filing rows where SEC 13F reports positive valueUsd with 0 or missing shares
+        f1 = [
+            self._mock_filing("0004000009", "2026-06-30", "2026-08-14", [("C_ZERO", 0, 1_500_000), ("C_META", 100, 10_000_000)]),
+            self._mock_filing("0004000009", "2026-09-30", "2026-11-16", [("C_ZERO", 0, 1_600_000), ("C_META", 130, 13_000_000)]),
+        ]
+        extracted = build_data.extract_canon_equity_shares(f1[0]["rows"], cusip_meta)
+        self.assertNotIn("ZERO", extracted)
+        self.assertEqual(extracted["META"], 100.0)
+
+        res = build_data.compute_stock_thesis_persistence(
+            raw_fund_filings={"0004000009": f1},
+            cusip_meta=cusip_meta,
+            eligible_ciks={"0004000009"},
+            elite_ciks={"0004000009"},
+            latest_pe_mode="2026-09-30",
+        )
+        self.assertNotIn("ZERO", res)
+        self.assertEqual(res["META"]["consecutiveNetBuyQuarters"], 1)
+        self.assertEqual(res["META"]["direction"], "ACCUMULATION")
+
     def test_actionability_matrix_all_verdicts_dilution_and_guardrails(self) -> None:
         skill_map = {"0001": 92.0, "0002": 84.0, "0003": 79.0, "0004": 48.0}
         strong_movers = [
