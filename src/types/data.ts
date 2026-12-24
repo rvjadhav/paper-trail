@@ -41,6 +41,9 @@ export interface ActionabilityMatrix {
   score: number;
   verdict: ActionVerdict;
   pillars: ConvictionPillars;
+  catalystAdj?: number;
+  valuationAdj?: number;
+  catalystNotes?: string[];
   summary: string;
   thesisPersistence?: ThesisPersistenceSummary | null;
 }
@@ -714,6 +717,172 @@ export interface BenchmarkSeries {
   curve: EquityPoint[];
 }
 
+export interface StockValuationMetrics {
+  priceToSales: number | null;
+  priceToFcf: number | null;
+  ruleOf40: number | null;
+  garpRatio: number | null;
+  valuationScore: number | null;
+  valuationLabel:
+    | 'Deep Value Growth'
+    | 'Attractive GARP'
+    | 'Fairly Priced'
+    | 'Rich Multiple'
+    | 'Extreme Multiple'
+    | null;
+  valuationAdj?: number;
+}
+
+export interface StockTechnicalMetrics {
+  rs1mVsQqqPct: number | null;
+  rs3mVsQqqPct: number | null;
+  rs6mVsQqqPct: number | null;
+  distSma50Pct: number | null;
+  distSma200Pct: number | null;
+  sma50Above200: boolean | null;
+  pctFrom52wHigh: number | null;
+  high52wUsd: number | null;
+  low52wUsd: number | null;
+  sma50Usd: number | null;
+  sma200Usd: number | null;
+  atr14Pct: number | null;
+  trendStage:
+    | 'Leading Uptrend'
+    | 'Constructive Pullback'
+    | 'Base / Consolidating'
+    | 'Extended Breakout'
+    | 'Structural Breakdown'
+    | null;
+  technicalScore: number | null;
+}
+
+export interface TradeSetupPlan {
+  side: 'BUY' | 'SELL';
+  entryLowUsd?: number;
+  entryHighUsd?: number;
+  invalidationStopUsd?: number;
+  downsideRiskPct?: number;
+  targetLowUsd?: number;
+  targetMidUsd?: number;
+  targetHighUsd?: number;
+  upsidePotentialPct?: number;
+  upsideRangePct?: [number, number];
+  riskRewardRatio?: number;
+  exitCategory?: string;
+  reclaimInvalidationUsd?: number;
+  reclaimInvalidationPct?: number;
+  supportFloorUsd?: number;
+  downsideVulnerabilityPct?: number;
+  atr14Pct?: number;
+  setupNote: string;
+}
+
+export interface TradeIdeaEntry {
+  rank: number;
+  ticker: string;
+  name: string;
+  sector: string;
+  subSector: string;
+  isTechTmt: boolean;
+  side: 'BUY' | 'SELL';
+  tradeScore: number;
+  exitCategory?: string;
+  actionabilityScore: number;
+  actionVerdict: ActionVerdict;
+  actionPillars?: ConvictionPillars | null;
+  priceUsd: number | null;
+  stockTtmPct: number | null;
+  marketCapUsd: number | null;
+  marketCapTier: MarketCapTier | null;
+  estQuarterVwap: number | null;
+  pctVsQuarterVwap: number | null;
+  entryZoneStatus: EntryZoneStatus | null;
+  holderCount: number;
+  eliteHoldersCount: number;
+  eliteBuyersCount: number;
+  eliteSellersCount: number;
+  newCount: number;
+  addedCount: number;
+  trimmedCount: number;
+  exitedCount: number;
+  netEstFlowUsd: number;
+  maxFundWeightPct: number;
+  avgFundWeightPct: number;
+  fundamentals: StockFundamentals | null;
+  valuation: StockValuationMetrics | null;
+  technicals: StockTechnicalMetrics | null;
+  insiderSignalLabel: InsiderSignalLabel | null;
+  insiderBuyValueUsd: number | null;
+  insiderSellValueUsd: number | null;
+  convergenceTier: ConvergenceTier | null;
+  has13DActivist: boolean;
+  tags: string[];
+  reasons: string[];
+  tradeSetup: TradeSetupPlan;
+  topFunds: Array<{
+    cik: string;
+    fundName: string;
+    fundTier: FundTier;
+    weightPct: number;
+    action: string;
+  }>;
+}
+
+export interface TradeIdeasData {
+  asOfDate: string;
+  quarterLabel: string;
+  methodologySummary: string;
+  summaryStats: {
+    totalBuyCandidates: number;
+    totalSellCandidates: number;
+    topBuysCount: number;
+    topSellsCount: number;
+    avgEstUpsidePct: number | null;
+    avgRiskRewardRatio: number | null;
+    emergingBuysCount: number;
+    dualConvictionBuysCount: number;
+    insiderConfirmedSellsCount: number;
+  };
+  topBuys: TradeIdeaEntry[];
+  topSells: TradeIdeaEntry[];
+}
+
+export interface SignalCohortHorizonStats {
+  sampleCount: number;
+  quartersEvaluated: number;
+  avgReturnPct: number | null;
+  medianReturnPct: number | null;
+  qqqAvgReturnPct: number | null;
+  avgAlphaVsQqqPct: number | null;
+  hitRatePct: number | null;
+  topQuartileUpsidePct: number | null;
+  avgMaxDrawdownPct: number | null;
+}
+
+export interface SignalCohortEntry {
+  id: string;
+  label: string;
+  side: 'BUY' | 'SELL';
+  description: string;
+  horizons: Record<'3M' | '6M' | '12M', SignalCohortHorizonStats>;
+}
+
+export interface SignalBacktestCurvePoint {
+  date: string;
+  highUpsideBuysNav: number;
+  highConvictionSellsNav: number;
+  qqqNav: number;
+}
+
+export interface SignalBacktestData {
+  executionMode: ReturnMode;
+  txCostRoundTripBps: number;
+  methodologyNote: string;
+  cohorts: SignalCohortEntry[];
+  longShortSpreadPct: Record<'3M' | '6M' | '12M', number | null>;
+  quarterlyCurves: SignalBacktestCurvePoint[];
+}
+
 export interface StockIndexEntry {
   ticker: string;
   name: string;
@@ -721,9 +890,11 @@ export interface StockIndexEntry {
   subSector: string;
   shard: number;
   priceUsd: number | null;
+  marketCapUsd?: number | null;
   marketCapTier: MarketCapTier | null;
   holderCount: number;
   eliteHoldersCount: number;
+  netEstFlowUsd?: number | null;
   signalVerdict: string;
   entryZoneStatus: EntryZoneStatus | null;
   pctVsQuarterVwap: number | null;
@@ -737,10 +908,20 @@ export interface StockIndexEntry {
   alphaDecayStatus?: AlphaDecayStatus | null;
   actionabilityScore?: number | null;
   actionVerdict?: ActionVerdict | null;
+  actionPillars?: ConvictionPillars | null;
+  actionCatalystAdj?: number | null;
+  actionValuationAdj?: number | null;
+  priceToSales?: number | null;
+  priceToFcf?: number | null;
+  ruleOf40?: number | null;
+  valuationLabel?: StockValuationMetrics['valuationLabel'];
+  rs3mVsQqqPct?: number | null;
+  trendStage?: StockTechnicalMetrics['trendStage'];
   consecutiveNetBuyQuarters?: number | null;
   consecutiveNetSellQuarters?: number | null;
   insiderSignalLabel?: InsiderSignalLabel | null;
   insiderBuyValueUsd?: number | null;
+  insiderSellValueUsd?: number | null;
   insiderBuyersCount?: number | null;
   convergenceScore?: number | null;
   convergenceTier?: ConvergenceTier | null;
@@ -790,6 +971,9 @@ export interface StockDetail {
   pctVsQuarterVwap: number | null;
   entryZoneStatus: EntryZoneStatus | null;
   fundamentals: StockFundamentals | null;
+  valuation?: StockValuationMetrics | null;
+  technicals?: StockTechnicalMetrics | null;
+  tradeSetup?: TradeSetupPlan | null;
   signalVerdict: string;
   idealPortfolioRank: number | null;
   idealWeightPct: number | null;
@@ -848,6 +1032,8 @@ export interface UniverseFunnel {
   midQuarterAlertsCount: number;
   form4ClusterBuysCount?: number;
   dualConvictionCount?: number;
+  tradeIdeasBuysCount?: number;
+  tradeIdeasSellsCount?: number;
   bulkDatasetsCount: number;
   bulkMaxFilingDate: string;
   postBulkFilingsCount: number;
@@ -885,6 +1071,8 @@ export interface PaperTrailSummaryDataset {
   };
   signalScreener: SignalScreenerData;
   idealPortfolio: IdealPortfolioData;
+  tradeIdeas?: TradeIdeasData;
+  signalBacktest?: SignalBacktestData;
   fundUpdates: FundUpdateSummary[];
   updatesOverview: UpdatesOverview;
   midQuarterAlerts: MidQuarterAlert[];

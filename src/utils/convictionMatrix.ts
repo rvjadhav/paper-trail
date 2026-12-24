@@ -432,6 +432,9 @@ export function computeActionabilityMatrix(
       (exitedCount >= 1 || hasMultiQSell) &&
       hasNegFlow);
 
+  const isDeepPullback =
+    params.pctVsQuarterVwap != null && Number.isFinite(params.pctVsQuarterVwap) && params.pctVsQuarterVwap < -15;
+
   let summary: string;
   if (severeExitSignal || (totalScore < 35 && hasDistributionEvidence)) {
     verdict = 'EXIT SIGNAL';
@@ -451,9 +454,11 @@ export function computeActionabilityMatrix(
   } else if (totalScore < 50) {
     verdict = 'HOLD';
     if (priceR < 8 && xbrlR < 9) {
-      summary = `Institutional selling is limited (+${totalBuyers}/-${totalSellers}), but extended Q-VWAP pricing (${priceR}/25) & XBRL gate (${xbrlR}/25) hold rating at ${totalScore}/100.`;
+      const pxDesc = isDeepPullback ? 'deep drawdown below Q-VWAP' : 'extended Q-VWAP pricing';
+      summary = `Institutional selling is limited (+${totalBuyers}/-${totalSellers}), but ${pxDesc} (${priceR}/25) & XBRL gate (${xbrlR}/25) hold rating at ${totalScore}/100.`;
     } else if (priceR < 8) {
-      summary = `Institutions remain supportive (+${totalBuyers}/-${totalSellers}), but extended Q-VWAP pricing (${priceR}/25) caps reward-to-risk at Hold.`;
+      const pxDesc = isDeepPullback ? 'deep pullback below Q-VWAP requiring stabilization' : 'extended Q-VWAP pricing';
+      summary = `Institutions remain supportive (+${totalBuyers}/-${totalSellers}), but ${pxDesc} (${priceR}/25) caps reward-to-risk at Hold.`;
     } else if (xbrlR < 9) {
       summary = `Flows are constructive (+${totalBuyers}/-${totalSellers}), but XBRL profitability/dilution gate (${xbrlR}/25) caps conviction at Hold.`;
     } else {
@@ -462,7 +467,9 @@ export function computeActionabilityMatrix(
   } else if (verdict === 'STRONG ACCUMULATE') {
     if (priceR < 12) {
       verdict = 'ACCUMULATE ON DIP';
-      summary = `Strong Elite flow (${flowR}/25) & quality (${xbrlR}/25), but price is extended vs. Est. Q-VWAP (Price ${priceR}/25) — stage buys on pullbacks.`;
+      summary = isDeepPullback
+        ? `Strong Elite flow (${flowR}/25) & quality (${xbrlR}/25), trading deep below Est. Q-VWAP (${params.pctVsQuarterVwap?.toFixed(1)}%) — stage buys as trend stabilizes.`
+        : `Strong Elite flow (${flowR}/25) & quality (${xbrlR}/25), but price is extended vs. Est. Q-VWAP (Price ${priceR}/25) — stage buys on pullbacks.`;
     } else if (xbrlR < 8) {
       verdict = 'HOLD';
       summary = `Strong institutional buying offset by weak XBRL fundamentals / SBC dilution (XBRL Gate ${xbrlR}/25); monitor execution.`;
@@ -477,7 +484,9 @@ export function computeActionabilityMatrix(
       verdict = 'HOLD';
       summary = `Institutional interest present, but XBRL profitability/dilution gate (${xbrlR}/25) warrants patience at Hold.`;
     } else if (priceR < 12) {
-      summary = `High smart-money conviction capped by extended price vs. Q-VWAP (${priceR}/25); target pullbacks toward institutional cost basis.`;
+      summary = isDeepPullback
+        ? `High smart-money conviction trading deep below Est. Q-VWAP (${params.pctVsQuarterVwap?.toFixed(1)}%); stage entries as price stabilizes.`
+        : `High smart-money conviction capped by extended price vs. Q-VWAP (${priceR}/25); target pullbacks toward institutional cost basis.`;
     } else {
       summary = `Constructive accumulation setup (${totalScore}/100) near favorable Q-VWAP cost basis (${priceR}/25).`;
     }
@@ -516,6 +525,29 @@ export function resolveActionabilityMatrix(
   }
   if (options?.fallbackActionability) {
     return options.fallbackActionability;
+  }
+  // Canonical Python-emitted StockIndexEntry pillars & score: avoid client-side score drift
+  if (
+    'actionPillars' in input &&
+    input.actionPillars &&
+    input.actionabilityScore != null &&
+    input.actionVerdict
+  ) {
+    const p = input.actionPillars;
+    const catAdj = input.actionCatalystAdj ?? 0;
+    const valAdj = input.actionValuationAdj ?? 0;
+    const adjParts: string[] = [];
+    if (catAdj !== 0) adjParts.push(`Catalyst ${catAdj > 0 ? '+' : ''}${catAdj.toFixed(1)}`);
+    if (valAdj !== 0) adjParts.push(`GARP ${valAdj > 0 ? '+' : ''}${valAdj.toFixed(1)}`);
+    const adjText = adjParts.length > 0 ? ` (${adjParts.join(', ')})` : '';
+    return {
+      score: input.actionabilityScore,
+      verdict: input.actionVerdict,
+      pillars: p,
+      catalystAdj: catAdj,
+      valuationAdj: valAdj,
+      summary: `Canonical 4-pillar score ${input.actionabilityScore.toFixed(1)}/100: Flow ${p.flowImpulse}, Price ${p.priceDiscipline}, XBRL ${p.xbrlQuality}, Persist ${p.thesisPersistence}${adjText}.`,
+    };
   }
 
   const ad = resolveAlphaDecayMetrics(input, { latestQuarterLabel: options?.latestQuarterLabel });

@@ -544,6 +544,32 @@ export const StockDetailDrawer: FC<StockDetailDrawerProps> = ({
                         </div>
                       </div>
 
+                      {(Boolean(actionability.catalystAdj) || Boolean(actionability.valuationAdj)) && (
+                        <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', marginTop: '0.65rem' }}>
+                          {actionability.catalystAdj != null && actionability.catalystAdj !== 0 && (
+                            <span
+                              className={`chip mono ${actionability.catalystAdj > 0 ? 'chip-pos' : 'chip-neg'}`}
+                              style={{ fontSize: '0.7rem' }}
+                            >
+                              Real-Time Catalyst Overlay: {actionability.catalystAdj > 0 ? '+' : ''}
+                              {actionability.catalystAdj.toFixed(1)} pts
+                              {actionability.catalystNotes?.length
+                                ? ` (${actionability.catalystNotes.slice(0, 2).join(', ')})`
+                                : ''}
+                            </span>
+                          )}
+                          {actionability.valuationAdj != null && actionability.valuationAdj !== 0 && (
+                            <span
+                              className={`chip mono ${actionability.valuationAdj > 0 ? 'chip-pos' : 'chip-warn'}`}
+                              style={{ fontSize: '0.7rem' }}
+                            >
+                              GARP Valuation Overlay: {actionability.valuationAdj > 0 ? '+' : ''}
+                              {actionability.valuationAdj.toFixed(1)} pts
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                       <div
                         className={`alpha-decay-banner ${actionVerdictChipClass(actionability.verdict)}`}
                         style={{ marginTop: '0.78rem' }}
@@ -551,6 +577,181 @@ export const StockDetailDrawer: FC<StockDetailDrawerProps> = ({
                         <div>
                           <strong style={{ marginRight: '0.45rem' }}>{actionability.verdict}:</strong>
                           <span>{actionability.summary}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Quantified Trade Setup, GARP Valuation & Technical Trend */}
+                {(detail.tradeSetup || detail.valuation || detail.technicals) && (
+                  <div className="panel" style={{ marginBottom: '1.15rem' }} aria-label="Quantified Trade Setup and Valuation">
+                    <div className="panel-header">
+                      <div>
+                        <h3 className="panel-title" style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                          <BarChart3 size={16} color="var(--accent-primary)" /> Quantified Trade Setup, GARP Valuation &amp; Technicals
+                        </h3>
+                        <p className="panel-subtitle">
+                          {detail.tradeSetup?.setupNote ?? 'Model-estimated entry/risk levels, GARP multiples & relative strength vs. QQQ'}
+                        </p>
+                      </div>
+                      <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                        {detail.valuation?.valuationLabel && (
+                          <span
+                            className={`chip ${
+                              detail.valuation.valuationLabel === 'Deep Value Growth' ||
+                              detail.valuation.valuationLabel === 'Attractive GARP'
+                                ? 'chip-pos'
+                                : detail.valuation.valuationLabel === 'Extreme Multiple'
+                                  ? 'chip-neg'
+                                  : 'chip-neutral'
+                            }`}
+                          >
+                            {detail.valuation.valuationLabel}
+                          </span>
+                        )}
+                        {detail.technicals?.trendStage && (
+                          <span
+                            className={`chip ${
+                              detail.technicals.trendStage === 'Leading Uptrend'
+                                ? 'chip-pos'
+                                : detail.technicals.trendStage === 'Structural Breakdown'
+                                  ? 'chip-neg'
+                                  : 'chip-tech'
+                            }`}
+                          >
+                            {detail.technicals.trendStage}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div style={{ padding: '0.95rem 1.25rem' }}>
+                      {detail.tradeSetup && (
+                        <div className="trade-setup-strip" style={{ marginBottom: '0.85rem' }}>
+                          {detail.tradeSetup.side === 'BUY' ? (
+                            <>
+                              <div className="setup-metric">
+                                <span className="setup-lbl">Ideal Entry Zone</span>
+                                <span className="setup-val mono">
+                                  {detail.tradeSetup.entryLowUsd != null && detail.tradeSetup.entryHighUsd != null
+                                    ? `$${detail.tradeSetup.entryLowUsd.toFixed(2)}–$${detail.tradeSetup.entryHighUsd.toFixed(2)}`
+                                    : '—'}
+                                </span>
+                              </div>
+                              <div className="setup-metric">
+                                <span className="setup-lbl">Invalidation Stop</span>
+                                <span className="setup-val neg mono">
+                                  {detail.tradeSetup.invalidationStopUsd != null
+                                    ? `$${detail.tradeSetup.invalidationStopUsd.toFixed(2)}`
+                                    : '—'}
+                                  {detail.tradeSetup.downsideRiskPct != null
+                                    ? ` (${detail.tradeSetup.downsideRiskPct.toFixed(1)}%)`
+                                    : ''}
+                                </span>
+                              </div>
+                              <div className="setup-metric">
+                                <span className="setup-lbl">Est. 12M Upside</span>
+                                <span className="setup-val pos mono">
+                                  {detail.tradeSetup.upsidePotentialPct != null
+                                    ? `+${detail.tradeSetup.upsidePotentialPct.toFixed(0)}%`
+                                    : '—'}
+                                  {detail.tradeSetup.targetMidUsd != null
+                                    ? ` ($${detail.tradeSetup.targetMidUsd.toFixed(2)})`
+                                    : ''}
+                                </span>
+                              </div>
+                              <div className="setup-metric">
+                                <span className="setup-lbl">Risk / Reward</span>
+                                <span className="setup-val mono" style={{ fontWeight: 700 }}>
+                                  {detail.tradeSetup.riskRewardRatio != null
+                                    ? `${detail.tradeSetup.riskRewardRatio.toFixed(2)}x`
+                                    : '—'}
+                                </span>
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="setup-metric">
+                                <span className="setup-lbl">Downside Vulnerability</span>
+                                <span className="setup-val neg mono">
+                                  {detail.tradeSetup.downsideVulnerabilityPct != null
+                                    ? `${detail.tradeSetup.downsideVulnerabilityPct.toFixed(0)}%`
+                                    : '—'}
+                                </span>
+                              </div>
+                              <div className="setup-metric">
+                                <span className="setup-lbl">Est. Support Floor</span>
+                                <span className="setup-val neg mono">
+                                  {detail.tradeSetup.supportFloorUsd != null
+                                    ? `$${detail.tradeSetup.supportFloorUsd.toFixed(2)}`
+                                    : '—'}
+                                </span>
+                              </div>
+                              <div className="setup-metric">
+                                <span className="setup-lbl">Bearish Invalidation</span>
+                                <span className="setup-val mono">
+                                  {detail.tradeSetup.reclaimInvalidationUsd != null
+                                    ? `$${detail.tradeSetup.reclaimInvalidationUsd.toFixed(2)}`
+                                    : '—'}
+                                  {detail.tradeSetup.reclaimInvalidationPct != null
+                                    ? ` (+${detail.tradeSetup.reclaimInvalidationPct.toFixed(1)}%)`
+                                    : ''}
+                                </span>
+                              </div>
+                              <div className="setup-metric">
+                                <span className="setup-lbl">14d ATR Volatility</span>
+                                <span className="setup-val mono">
+                                  {detail.tradeSetup.atr14Pct != null ? `${detail.tradeSetup.atr14Pct.toFixed(1)}%` : '—'}
+                                </span>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )}
+
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
+                          gap: '0.6rem',
+                        }}
+                      >
+                        <div className="mini-stat-box">
+                          <div className="mini-stat-label">P / Sales (TTM)</div>
+                          <div className="mini-stat-val mono">
+                            {detail.valuation?.priceToSales != null ? `${detail.valuation.priceToSales.toFixed(1)}x` : '—'}
+                          </div>
+                        </div>
+                        <div className="mini-stat-box">
+                          <div className="mini-stat-label">P / FCF (TTM)</div>
+                          <div className="mini-stat-val mono">
+                            {detail.valuation?.priceToFcf != null ? `${detail.valuation.priceToFcf.toFixed(1)}x` : '—'}
+                          </div>
+                        </div>
+                        <div className="mini-stat-box">
+                          <div className="mini-stat-label">Rule of 40</div>
+                          <div className="mini-stat-val mono">
+                            {detail.valuation?.ruleOf40 != null ? detail.valuation.ruleOf40.toFixed(1) : '—'}
+                          </div>
+                        </div>
+                        <div className="mini-stat-box">
+                          <div className="mini-stat-label">3M RS vs QQQ</div>
+                          <div className={`mini-stat-val mono ${returnClass(detail.technicals?.rs3mVsQqqPct)}`}>
+                            {formatSignedPct(detail.technicals?.rs3mVsQqqPct)}
+                          </div>
+                        </div>
+                        <div className="mini-stat-box">
+                          <div className="mini-stat-label">6M RS vs QQQ</div>
+                          <div className={`mini-stat-val mono ${returnClass(detail.technicals?.rs6mVsQqqPct)}`}>
+                            {formatSignedPct(detail.technicals?.rs6mVsQqqPct)}
+                          </div>
+                        </div>
+                        <div className="mini-stat-box">
+                          <div className="mini-stat-label">vs 200-DMA</div>
+                          <div className={`mini-stat-val mono ${returnClass(detail.technicals?.distSma200Pct)}`}>
+                            {formatSignedPct(detail.technicals?.distSma200Pct)}
+                          </div>
                         </div>
                       </div>
                     </div>

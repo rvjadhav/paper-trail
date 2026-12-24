@@ -241,6 +241,37 @@ def validate_dataset(data_dir: Path, *, strict: bool = True) -> tuple[list[str],
             else:
                 warnings.append(msg)
 
+    # 8. Trade Ideas Desk & Signal Backtest sanity (strict on v3+ pipeline rebuilds)
+    trade_ideas = summary.get("tradeIdeas")
+    if isinstance(trade_ideas, dict):
+        top_buys = trade_ideas.get("topBuys") or []
+        top_sells = trade_ideas.get("topSells") or []
+        stats["tradeIdeasBuysCount"] = len(top_buys)
+        stats["tradeIdeasSellsCount"] = len(top_sells)
+        bad_buys = [
+            b.get("ticker")
+            for b in top_buys
+            if b.get("actionVerdict") in ("EXIT SIGNAL", "DISTRIBUTION WARNING")
+            or b.get("insiderSignalLabel") in ("CLUSTER_SELL", "DISCRETIONARY_SELL")
+        ]
+        if bad_buys:
+            msg = f"tradeIdeas.topBuys contains disqualified distribution/insider-sell ticker(s): {', '.join(str(x) for x in bad_buys[:6])}"
+            if strict:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
+        if strict and len(top_buys) < 5:
+            errors.append(f"tradeIdeas.topBuys abnormally sparse ({len(top_buys)} < 5)")
+    elif strict:
+        warnings.append("tradeIdeas object not present in summary.json")
+
+    sig_bt = summary.get("signalBacktest")
+    if isinstance(sig_bt, dict):
+        cohorts = sig_bt.get("cohorts") or []
+        stats["signalBacktestCohorts"] = len(cohorts)
+        if strict and len(cohorts) < 3:
+            errors.append(f"signalBacktest cohorts abnormally sparse ({len(cohorts)} < 3)")
+
     return errors, warnings, stats
 
 

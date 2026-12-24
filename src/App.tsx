@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { flushSync } from 'react-dom';
-import { Activity, Calendar, Database, Info, Layers, PieChart, Trophy, X } from 'lucide-react';
+import { Activity, Calendar, Database, Info, Layers, PieChart, Target, Trophy, X } from 'lucide-react';
 import type { PaperTrailSummaryDataset, ReturnMode, ReturnWindow } from './types/data';
 import {
   fetchBootstrap,
@@ -10,6 +10,7 @@ import {
   fetchUpdatesFeed,
 } from './utils/dataLoader';
 import { formatUsdCompact } from './utils/format';
+import { TradeIdeasTab } from './components/TradeIdeasTab';
 import { RankingTab } from './components/RankingTab';
 import { HoldingsTab } from './components/HoldingsTab';
 import { IdealPortfolioTab } from './components/IdealPortfolioTab';
@@ -22,7 +23,7 @@ import { buildConvictionLookupMap, buildUnifiedConvictionList } from './utils/co
 import { buildConvergenceFeed, buildDualConvictionLookup } from './utils/convergence';
 import { useModalFocusTrap } from './utils/useModalFocusTrap';
 
-type PrimaryTab = 'ranking' | 'holdings' | 'ideal' | 'updates';
+type PrimaryTab = 'ideas' | 'ranking' | 'holdings' | 'ideal' | 'updates';
 
 const THEME_STORAGE_KEY = 'paper-trail-theme';
 
@@ -61,11 +62,11 @@ function applyThemeToDocument(theme: ThemeMode): void {
 function parseHashState(): { tab: PrimaryTab; cik: string | null; stock: string | null } {
   const h = window.location.hash.replace(/^#/, '');
   const [tabPart, subPart] = h.split('/');
-  const validTabs: PrimaryTab[] = ['ranking', 'holdings', 'ideal', 'updates'];
+  const validTabs: PrimaryTab[] = ['ideas', 'ranking', 'holdings', 'ideal', 'updates'];
   if (tabPart === 'stock' && subPart && /^[A-Za-z0-9.-]{1,12}$/.test(subPart)) {
-    return { tab: 'ranking', cik: null, stock: subPart.toUpperCase() };
+    return { tab: 'ideas', cik: null, stock: subPart.toUpperCase() };
   }
-  const tab = validTabs.includes(tabPart as PrimaryTab) ? (tabPart as PrimaryTab) : 'ranking';
+  const tab = validTabs.includes(tabPart as PrimaryTab) ? (tabPart as PrimaryTab) : 'ideas';
   const cik = subPart && /^\d{10}$/.test(subPart) ? subPart : null;
   const stock =
     !cik && subPart && /^[A-Za-z0-9.-]{1,12}$/.test(subPart) ? subPart.toUpperCase() : null;
@@ -400,7 +401,7 @@ export function App() {
     setReturnToStockTicker(null);
     setUpdateReturnToFund(false);
     setShowMethodology(false);
-    setActiveTabState('ranking');
+    setActiveTabState('ideas');
     setWindowSize('TTM');
     setMode('filing_lag');
     setHomeResetKey((k) => k + 1);
@@ -679,6 +680,24 @@ export function App() {
           <nav className="primary-nav" role="tablist" aria-label="Primary sections">
             <button
               type="button"
+              id="tab-ideas"
+              role="tab"
+              aria-selected={activeTab === 'ideas'}
+              aria-controls="panel-ideas"
+              className={`nav-tab ${activeTab === 'ideas' ? 'active' : ''}`}
+              onClick={() => setActiveTab('ideas')}
+            >
+              <Target size={16} />
+              <span>Trade Ideas</span>
+              <span className="nav-count">
+                {dataset.tradeIdeas
+                  ? `${dataset.tradeIdeas.topBuys.length}B / ${dataset.tradeIdeas.topSells.length}S`
+                  : 'Desk'}
+              </span>
+            </button>
+
+            <button
+              type="button"
               id="tab-ranking"
               role="tab"
               aria-selected={activeTab === 'ranking'}
@@ -740,6 +759,20 @@ export function App() {
 
       {/* Persistent Tab Panels (preserve scroll/filter/sort state across tab switches) */}
       <main className="main-content">
+        <div
+          id="panel-ideas"
+          role="tabpanel"
+          aria-labelledby="tab-ideas"
+          hidden={activeTab !== 'ideas'}
+        >
+          <TradeIdeasTab
+            tradeIdeas={dataset.tradeIdeas}
+            signalBacktest={dataset.signalBacktest}
+            onSelectStock={handleSelectStock}
+            onSelectFund={setSelectedFundCik}
+          />
+        </div>
+
         <div
           id="panel-ranking"
           role="tabpanel"

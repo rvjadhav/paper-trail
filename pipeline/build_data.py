@@ -52,6 +52,14 @@ from security_resolver import (
     resolve_cusips,
     split_factor_between,
 )
+from signal_backtest import run_signal_cohort_backtest
+from trade_signals import (
+    build_trade_ideas_desk,
+    build_trade_setup_plan,
+    compute_catalyst_adjustment,
+    compute_pit_technical_metrics,
+    compute_valuation_metrics,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PUBLIC_DATA_DIR = ROOT_DIR / "public" / "data"
@@ -1089,16 +1097,23 @@ def compute_ideal_portfolio_weights(
     subsector_cap_pct: float = IDEAL_MAX_SUBSECTOR_CAP_PCT,
     fundamentals_by_ticker: dict[str, dict[str, Any]] | None = None,
     risk_style: str = "balanced",
+    qqq_nav: np.ndarray | None = None,
+    form4_by_ticker: dict[str, dict[str, Any]] | None = None,
+    alerts_by_ticker: dict[str, list[dict[str, Any]]] | None = None,
+    valuation_by_ticker: dict[str, dict[str, Any]] | None = None,
+    technicals_by_ticker: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, float], dict[str, dict[str, Any]], list[tuple[str, float]]]:
     """
     Score actively traded US stocks across Elite-50 / ranked funds by:
       - 50/50 blended Orthogonal Multi-Horizon Return & Risk-Adjusted Skill Score^1.5
-      - sqrt(portfolio weight) × Tech/TMT relevance × multi-fund consensus
+        with trailing 6M relative-alpha regime damping on slumping managers
+      - sqrt(portfolio weight) × Tech/TMT relevance × multi-fund consensus (with specialist
+        breadth normalization in High-Upside mode to eliminate Mega-Cap closet indexing)
       - Full QoQ accumulation impulse INCLUDING complete fund exits (NEW/ADDED/TRIMMED/EXITED)
+      - Real-time Form 4 insider buying/selling & Schedule 13D activist catalysts
+      - GARP Valuation headroom & strictly PIT Relative Strength vs QQQ + 50/200-DMA structure
       - Asymmetric 63d downside semi-deviation sizing + SEC XBRL Fundamental Quality Override
-        (shields high-beta elite compounders while keeping 0.65x guard on weak/cash-burning names)
-      - Lag anti-chasing & quality-aware 200-DMA breakdown guard
-      - Actionability Matrix alignment (excludes EXIT SIGNAL from Top-40, damps DISTRIBUTION WARNING)
+      - Actionability Matrix alignment (excludes EXIT SIGNAL; sharply damps/excludes DISTRIBUTION WARNING)
       - Simultaneous single-stock (8%) AND sub-sector (30%) water-fill caps.
     Computes both Balanced Compounder ('rawScore') and High-Upside Growth ('highUpsideScore')
     scores on every qualified stock; 'risk_style' selects which score drives returned weights.
@@ -1118,12 +1133,28 @@ def compute_ideal_portfolio_weights(
                 canon_cusip_by_ticker[tk] = c_key
 
     ortho_scores = compute_orthogonal_fund_scores(funds_subset, fund_navs_mode, cal_dates, win_indices)
+    ref_idx = (n_dates - 1) if n_dates > 0 else max(0, len(cal_dates) - 1)
+    s6m_idx = max(0, ref_idx - 126)
+    qqq_6m_ret: float | None = None
+    if qqq_nav is not None and ref_idx - s6m_idx >= 60 and len(qqq_nav) > ref_idx:
+        q0, q1 = float(qqq_nav[s6m_idx]), float(qqq_nav[ref_idx])
+        if not math.isnan(q0) and not math.isnan(q1) and q0 > 0:
+            qqq_6m_ret = (q1 / q0) - 1.0
+
     fund_scores: dict[str, float] = {}
     for f in funds_subset:
         cik = f["cik"]
         sk = f["metrics"][mode].get("skillScore")
         sk_norm = (0.25 + 0.75 * (sk / 100.0)) if sk is not None else 0.5
-        fund_scores[cik] = 0.50 * ortho_scores.get(cik, 0.5) + 0.50 * sk_norm
+        base_f = 0.50 * ortho_scores.get(cik, 0.5) + 0.50 * sk_norm
+        rec_mult = 1.0
+        if qqq_6m_ret is not None:
+            f_arr = fund_navs_mode.get(cik)
+            if f_arr is not None and len(f_arr) > ref_idx and not math.isnan(f_arr[s6m_idx]) and not math.isnan(f_arr[ref_idx]) and f_arr[s6m_idx] > 0:
+                if not np.any(np.isnan(f_arr[s6m_idx : ref_idx + 1])):
+                    f_6m = (float(f_arr[ref_idx]) / float(f_arr[s6m_idx])) - 1.0
+                    rec_mult = _linear_scale(f_6m - qqq_6m_ret, -0.18, 0.72, 0.15, 1.12)
+        fund_scores[cik] = base_f * rec_mult
 
     stock_agg: dict[str, dict[str, Any]] = {}
     for f in funds_subset:
@@ -1205,7 +1236,6 @@ def compute_ideal_portfolio_weights(
             elif hm["status"] == "TRIMMED":
                 rec["netTrim"] += 1
 
-    ref_idx = (n_dates - 1) if n_dates > 0 else max(0, len(cal_dates) - 1)
     qd_idx = (
         find_idx_on_or_before(cal_dates, latest_quarter_end)
         if (latest_quarter_end and cal_dates)
@@ -1230,24 +1260,56 @@ def compute_ideal_portfolio_weights(
         ) / max(1, cnt + net_exit)
 
         act_info = actionability_by_ticker.get(t) if actionability_by_ticker is not None else None
-        act_mult = 1.0
+        act_mult_bal = 1.0
+        act_mult_hu = 1.0
         if act_info:
             verdict = act_info.get("verdict")
             if verdict == "EXIT SIGNAL":
-                act_mult = 0.25
+                act_mult_bal = 0.25
+                act_mult_hu = 0.15
                 exit_signal_excluded.add(t)
             elif verdict == "DISTRIBUTION WARNING":
-                act_mult = 0.65
+                act_mult_bal = 0.48
+                act_mult_hu = 0.28
+                if risk_style == "high_upside":
+                    exit_signal_excluded.add(t)
             elif verdict == "STRONG ACCUMULATE":
-                act_mult = 1.12
+                act_mult_bal = 1.14
+                act_mult_hu = 1.18
             elif verdict == "ACCUMULATE ON DIP":
-                act_mult = 1.04
+                act_mult_bal = 1.05
+                act_mult_hu = 1.06
+
+        # Real-time Form 4 + 13D catalyst overlay
+        f4_t = form4_by_ticker.get(t) if form4_by_ticker is not None else None
+        al_t = alerts_by_ticker.get(t) if alerts_by_ticker is not None else None
+        cat_adj, _, heavy_insider_sell = compute_catalyst_adjustment(f4_t, al_t)
+        cat_mult_bal = _linear_scale(cat_adj, -11.0, 0.82, 11.0, 1.12)
+        cat_mult_hu = _linear_scale(cat_adj, -11.0, 0.74, 11.0, 1.20)
+        if heavy_insider_sell and risk_style == "high_upside" and buy_impulse <= 0.10:
+            exit_signal_excluded.add(t)
+
+        # GARP Valuation overlay
+        val_t = valuation_by_ticker.get(t) if valuation_by_ticker is not None else None
+        val_sc = float(val_t["valuationScore"]) if (val_t and val_t.get("valuationScore") is not None) else None
+        val_mult_bal = _linear_scale(val_sc, 20.0, 0.92, 85.0, 1.08) if val_sc is not None else 1.0
+        val_mult_hu = _linear_scale(val_sc, 20.0, 0.84, 85.0, 1.20) if val_sc is not None else 1.0
+
+        # Strictly PIT Relative Strength vs QQQ + Trend Confirmation
+        pdata = aligned_prices.get(t) if aligned_prices is not None else None
+        tech_t = (
+            technicals_by_ticker.get(t)
+            if technicals_by_ticker is not None
+            else (compute_pit_technical_metrics(pdata, qqq_nav, ref_idx) if qqq_nav is not None else None)
+        )
+        rs3 = tech_t.get("rs3mVsQqqPct") if tech_t else None
+        rs_mult_bal = _linear_scale(float(rs3), -22.0, 0.85, 25.0, 1.12) if rs3 is not None else 1.0
+        rs_mult_hu = _linear_scale(float(rs3), -22.0, 0.76, 28.0, 1.26) if rs3 is not None else 1.0
 
         fund_t = fundamentals_by_ticker.get(t) if fundamentals_by_ticker is not None else None
         fprof = _compute_fundamental_quality_profile(fund_t, act_info, buy_impulse)
         q_override = float(fprof["qualityOverride"])
 
-        pdata = aligned_prices.get(t) if aligned_prices is not None else None
         down_metrics = _compute_pit_downside_vol_metrics(pdata, ref_idx)
         raw_down_mult = (0.32 / max(0.15, down_metrics[0])) ** 0.50 if down_metrics is not None else 1.0
         quality_override_active = bool(down_metrics is not None and raw_down_mult < 0.95 and q_override >= 0.50)
@@ -1276,12 +1338,19 @@ def compute_ideal_portfolio_weights(
             * tech_mult_bal
             * vol_mult_bal
             * regime_mult_bal
-            * act_mult
+            * act_mult_bal
             * float(fprof["balancedFundamentalMult"])
+            * cat_mult_bal
+            * val_mult_bal
+            * rs_mult_bal
         )
 
-        # High-Upside Growth scoring
-        mom_mult_hu = 1.0 + 0.40 * max(-0.85, min(1.20, buy_impulse))
+        # High-Upside Growth scoring:
+        # Sub-linear breadth normalization prevents 35-fund mega-cap ubiquity from burying
+        # high-conviction specialist asymmetric compounders (e.g. 4-10 top funds at 4-8% weight).
+        hu_conv_base = rec["convSum"] / (max(1, cnt) ** 0.28)
+        specialist_boost = _linear_scale(max_w, 1.5, 0.92, 7.0, 1.32)
+        mom_mult_hu = 1.0 + 0.48 * max(-0.85, min(1.25, buy_impulse))
         tech_mult_hu = 1.0 if rec["isTechTmt"] else 0.50
         vol_mult_hu = _compute_pit_vol_mult(
             pdata,
@@ -1298,14 +1367,18 @@ def compute_ideal_portfolio_weights(
             risk_style="high_upside",
         )
         hu_score = (
-            rec["convSum"]
+            hu_conv_base
+            * specialist_boost
             * consensus_mult
             * mom_mult_hu
             * tech_mult_hu
             * vol_mult_hu
             * regime_mult_hu
-            * act_mult
+            * act_mult_hu
             * float(fprof["highUpsideMult"])
+            * cat_mult_hu
+            * val_mult_hu
+            * rs_mult_hu
         )
 
         rec["rawScore"] = bal_score
@@ -1577,6 +1650,13 @@ def run_ideal_portfolio_backtest(
                 pit_skill_norm[cik] = 0.25 + 0.75 * shrunk
 
         has_1y_cohort = 0 in h_ranks_pit and len(h_ranks_pit[0]) >= 25
+        s6m_bt = max(0, rebal_idx - 126)
+        q_6m_bt: float | None = None
+        if qqq_nav is not None and rebal_idx - s6m_bt >= 60 and len(qqq_nav) > rebal_idx:
+            q0_b, q1_b = float(qqq_nav[s6m_bt]), float(qqq_nav[rebal_idx])
+            if not math.isnan(q0_b) and not math.isnan(q1_b) and q0_b > 0:
+                q_6m_bt = (q1_b / q0_b) - 1.0
+
         scored_funds: list[tuple[str, float, dict[str, Any], dict[str, float], str, int]] = []
         for cik, cur_s, prev_shares, prev_rd, avail in active_cands:
             if has_1y_cohort and cik not in h_ranks_pit[0]:
@@ -1600,6 +1680,13 @@ def run_ideal_portfolio_backtest(
                 sc_pit = 0.50 * ortho_pit + 0.50 * pit_skill_norm[cik]
             else:
                 sc_pit = ortho_pit
+            # Strictly PIT 6M relative-alpha regime dampener on slumping managers
+            if q_6m_bt is not None:
+                nav_arr = navs_by_cik.get(cik)
+                if nav_arr is not None and len(nav_arr) > rebal_idx and not math.isnan(nav_arr[s6m_bt]) and not math.isnan(nav_arr[rebal_idx]) and nav_arr[s6m_bt] > 0:
+                    if not np.any(np.isnan(nav_arr[s6m_bt : rebal_idx + 1])):
+                        f_6m = (float(nav_arr[rebal_idx]) / float(nav_arr[s6m_bt])) - 1.0
+                        sc_pit *= _linear_scale(f_6m - q_6m_bt, -0.18, 0.72, 0.15, 1.12)
             distinct_q = len({s["reportDate"] for s in avail})
             scored_funds.append((cik, sc_pit, cur_s, prev_shares, prev_rd, distinct_q))
 
@@ -1646,9 +1733,11 @@ def run_ideal_portfolio_backtest(
                             s_trim[t] = s_trim.get(t, 0) + 1
 
         filt_scores: dict[str, float] = {}
+        bt_excluded: set[str] = set()
         for t, sc in s_scores.items():
             cnt = s_counts[t]
-            if cnt < 2 and s_max_w.get(t, 0.0) < 4.5:
+            max_w_t = s_max_w.get(t, 0.0)
+            if cnt < 2 and max_w_t < 4.5:
                 continue
             ex_cnt = s_exit.get(t, 0)
             cons_m = 1.0 + 0.18 * math.log(max(1, cnt))
@@ -1671,17 +1760,30 @@ def run_ideal_portfolio_backtest(
                 convex_q = _linear_scale(upside_ratio, 0.85, 0.0, 1.45, 0.25)
                 pit_q_ov = max(0.0, min(1.0, breadth_q + flow_q + convex_q))
 
+            # Strictly PIT Relative Strength vs QQQ + 200-DMA structure
+            tech_bt = compute_pit_technical_metrics(pdata, qqq_nav, rebal_idx) if qqq_nav is not None else {}
+            rs3_bt = tech_bt.get("rs3mVsQqqPct")
+            stage_bt = tech_bt.get("trendStage")
+
             if risk_style == "high_upside":
-                mom_m = 1.0 + 0.40 * max(-0.85, min(1.20, buy_imp))
+                if exit_ratio >= 0.28 and buy_imp <= -0.25:
+                    bt_excluded.add(t)
+                sc_eff = (sc / (max(1, cnt) ** 0.28)) * _linear_scale(max_w_t, 1.5, 0.92, 7.0, 1.32)
+                mom_m = 1.0 + 0.48 * max(-0.85, min(1.25, buy_imp))
                 tech_m = 1.0 if ticker_is_tech.get(t, False) else 0.50
+                rs_m = _linear_scale(float(rs3_bt), -22.0, 0.76, 28.0, 1.26) if rs3_bt is not None else 1.0
+                if stage_bt == "Structural Breakdown" and buy_imp <= 0.10:
+                    rs_m *= 0.78
                 convex_tilt = (
                     _linear_scale(upside_ratio, 0.75, 0.88, 1.50, 1.18)
                     if (down_m is not None and exit_ratio < 0.25)
-                    else (0.85 if exit_ratio >= 0.25 else 1.0)
+                    else (0.80 if exit_ratio >= 0.25 else 1.0)
                 )
             else:
+                sc_eff = sc
                 mom_m = 1.0 + 0.28 * max(-0.85, min(1.0, buy_imp))
                 tech_m = 1.0 if ticker_is_tech.get(t, False) else 0.68
+                rs_m = _linear_scale(float(rs3_bt), -22.0, 0.85, 25.0, 1.12) if rs3_bt is not None else 1.0
                 convex_tilt = 1.0
 
             vol_m = _compute_pit_vol_mult(
@@ -1698,7 +1800,7 @@ def run_ideal_portfolio_backtest(
                 quality_override=pit_q_ov,
                 risk_style=risk_style,
             )
-            filt_scores[t] = sc * cons_m * mom_m * tech_m * vol_m * regime_m * convex_tilt
+            filt_scores[t] = sc_eff * cons_m * mom_m * tech_m * vol_m * regime_m * convex_tilt * rs_m
 
         sorted_bt = sorted(filt_scores.items(), key=lambda x: x[1], reverse=True)
         top40 = _select_top_names_with_subsector_breadth(
@@ -1706,6 +1808,7 @@ def run_ideal_portfolio_backtest(
             subsector_by_ticker=ticker_sub_sector,
             max_names=40,
             subsector_cap=subsector_cap,
+            excluded_tickers=bt_excluded,
         )
         bt_w = waterfill_sector_and_stock_capped_weights(
             top40,
@@ -3155,10 +3258,14 @@ def compute_actionability_matrix(
     thesis_persistence: dict[str, Any] | None = None,
     is_core_consensus: bool = False,
     market_cap_usd: float | None = None,
+    form4_summary: dict[str, Any] | None = None,
+    alerts: list[dict[str, Any]] | None = None,
+    valuation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Unified Actionable Buy / Trim / Exit Conviction Matrix:
-      Combines 4 independent pillars (each 0-25 -> 0-100 Total Score):
+      Combines 4 independent pillars (each 0-25 -> 0-100 base score) PLUS real-time
+      Form 4 / Schedule 13D catalyst overlay (-11.5..+12) & GARP valuation overlay (-5..+5):
         1. Smart-Money Flow Impulse (split- & price-adjusted net dollar flow normalized by market cap & Elite skill)
         2. Price Discipline (humped distance to Est. Quarter-VWAP rewarding -5%..-10% entries & penalizing chases/falling knives)
         3. XBRL Quality Gate (Rev Growth + FCF Margin less SBC/Share Dilution penalty)
@@ -3373,11 +3480,15 @@ def compute_actionability_matrix(
 
     persistence_score = min(25.0, max(0.0, 12.5 + streak_delta + hold_delta))
 
+    # Real-time Form 4 + Schedule 13D/13G catalyst overlay & GARP valuation overlay
+    catalyst_adj, catalyst_notes, heavy_insider_sell = compute_catalyst_adjustment(form4_summary, alerts)
+    val_adj = float((valuation or {}).get("valuationAdj") or 0.0)
+
     flow_r = round(flow_impulse, 1)
     price_r = round(price_discipline, 1)
     xbrl_r = round(xbrl_quality, 1)
     pers_r = round(persistence_score, 1)
-    total_score = round(min(100.0, max(0.0, flow_r + price_r + xbrl_r + pers_r)), 1)
+    total_score = round(min(100.0, max(0.0, flow_r + price_r + xbrl_r + pers_r + catalyst_adj + val_adj)), 1)
 
     if total_score >= 72.0:
         verdict = "STRONG ACCUMULATE"
@@ -3390,12 +3501,15 @@ def compute_actionability_matrix(
     else:
         verdict = "EXIT SIGNAL"
 
+    is_deep_pullback = pct_vs_quarter_vwap is not None and float(pct_vs_quarter_vwap) < -15.0
+    elite_net_selling = elite_sellers_count >= 2 and elite_sellers_count >= elite_buyers_count + 2
     has_neg_or_flat_flow = net_est_flow_usd is None or net_est_flow_usd <= 0.0
     has_neg_flow = net_est_flow_usd is None or net_est_flow_usd < 0.0
     has_distribution_evidence = (
         (total_sellers > total_buyers)
         or (net_est_flow_usd is not None and net_est_flow_usd < 0.0)
         or (exited_count >= 2)
+        or heavy_insider_sell
     )
     has_multi_q_sell = bool(
         thesis_persistence and int(thesis_persistence.get("consecutiveNetSellQuarters", 0)) >= 2
@@ -3425,18 +3539,26 @@ def compute_actionability_matrix(
             and (exited_count >= 1 or has_multi_q_sell)
             and has_neg_flow
         )
+        or (
+            heavy_insider_sell
+            and total_sellers > total_buyers
+            and has_neg_flow
+            and total_score < 45.0
+        )
     )
 
     if severe_exit_signal or (total_score < 35.0 and has_distribution_evidence):
         verdict = "EXIT SIGNAL"
+        ins_note = " + Form 4 insider selling" if heavy_insider_sell else ""
         summary = (
             f"Multi-fund institutional distribution (+{total_buyers} buy vs -{total_sellers} sell, "
-            f"{exited_count} exits); capital preservation favors exit."
+            f"{exited_count} exits{ins_note}); capital preservation favors exit."
         )
     elif (
         alpha_decay_status == "FOMO_TRAP"
         or (flow_r <= 9.5 and total_sellers > total_buyers and has_neg_flow)
         or (pers_r <= 8.5 and total_sellers > total_buyers)
+        or (heavy_insider_sell and (total_sellers >= total_buyers or elite_net_selling))
         or (total_score < 50.0 and has_distribution_evidence)
     ):
         verdict = "DISTRIBUTION WARNING"
@@ -3444,6 +3566,11 @@ def compute_actionability_matrix(
             summary = (
                 f"Trading extended above Q-VWAP while smart money distributes "
                 f"(Flow {flow_r}/25, Price {price_r}/25); avoid chasing strength."
+            )
+        elif heavy_insider_sell and (total_sellers >= total_buyers or elite_net_selling):
+            summary = (
+                f"Active Form 4 discretionary insider selling coincides with institutional distribution "
+                f"(+{total_buyers}/-{total_sellers}, Elite +{elite_buyers_count}/-{elite_sellers_count}); trim risk."
             )
         else:
             summary = (
@@ -3453,13 +3580,15 @@ def compute_actionability_matrix(
     elif total_score < 50.0:
         verdict = "HOLD"
         if price_r < 8.0 and xbrl_r < 9.0:
+            px_desc = "deep drawdown below Q-VWAP" if is_deep_pullback else "extended Q-VWAP pricing"
             summary = (
-                f"Institutional selling is limited (+{total_buyers}/-{total_sellers}), but extended Q-VWAP pricing "
+                f"Institutional selling is limited (+{total_buyers}/-{total_sellers}), but {px_desc} "
                 f"({price_r}/25) & XBRL gate ({xbrl_r}/25) hold rating at {total_score}/100."
             )
         elif price_r < 8.0:
+            px_desc = "deep pullback below Q-VWAP requiring stabilization" if is_deep_pullback else "extended Q-VWAP pricing"
             summary = (
-                f"Institutions remain supportive (+{total_buyers}/-{total_sellers}), but extended Q-VWAP pricing "
+                f"Institutions remain supportive (+{total_buyers}/-{total_sellers}), but {px_desc} "
                 f"({price_r}/25) caps reward-to-risk at Hold."
             )
         elif xbrl_r < 9.0:
@@ -3473,12 +3602,30 @@ def compute_actionability_matrix(
                 f"XBRL {xbrl_r}, Persist {pers_r}); hold pending stronger alignment."
             )
     elif verdict == "STRONG ACCUMULATE":
-        if price_r < 12.0:
+        if heavy_insider_sell:
+            verdict = "HOLD"
+            summary = (
+                f"Constructive 13F pillars ({total_score}/100), but active Form 4 discretionary insider selling "
+                f"caps rating at Hold until selling abates."
+            )
+        elif elite_net_selling:
             verdict = "ACCUMULATE ON DIP"
             summary = (
-                f"Strong Elite flow ({flow_r}/25) & quality ({xbrl_r}/25), but price is extended vs. Est. Q-VWAP "
-                f"(Price {price_r}/25) — stage buys on pullbacks."
+                f"Broad inflows ({total_score}/100), but Elite-50 managers were net sellers "
+                f"(+{elite_buyers_count}/-{elite_sellers_count}) — wait for Elite re-accumulation."
             )
+        elif price_r < 12.0:
+            verdict = "ACCUMULATE ON DIP"
+            if is_deep_pullback:
+                summary = (
+                    f"Strong Elite flow ({flow_r}/25) & quality ({xbrl_r}/25), trading deep below Est. Q-VWAP "
+                    f"({float(pct_vs_quarter_vwap):+.1f}%) — stage buys as trend stabilizes."
+                )
+            else:
+                summary = (
+                    f"Strong Elite flow ({flow_r}/25) & quality ({xbrl_r}/25), but price is extended vs. Est. Q-VWAP "
+                    f"(Price {price_r}/25) — stage buys on pullbacks."
+                )
         elif xbrl_r < 8.0:
             verdict = "HOLD"
             summary = (
@@ -3491,22 +3638,35 @@ def compute_actionability_matrix(
                 f"Constructive multi-pillar profile ({total_score}/100); prefer staged entries near institutional Q-VWAP."
             )
         else:
+            cat_suffix = f" + {', '.join(catalyst_notes[:2])}" if catalyst_adj > 0 and catalyst_notes else ""
             summary = (
-                f"Aligned 4-pillar conviction ({total_score}/100): positive skill-weighted inflows ({flow_r}/25), "
-                f"disciplined entry ({price_r}/25), XBRL quality ({xbrl_r}/25) & persistence ({pers_r}/25)."
+                f"Aligned conviction ({total_score}/100): skill-weighted inflows ({flow_r}/25), "
+                f"disciplined entry ({price_r}/25), XBRL quality ({xbrl_r}/25) & persistence ({pers_r}/25){cat_suffix}."
             )
     elif verdict == "ACCUMULATE ON DIP":
-        if xbrl_r < 7.5:
+        if heavy_insider_sell:
+            verdict = "HOLD"
+            summary = (
+                f"Institutional interest ({total_score}/100) offset by active Form 4 discretionary insider selling; "
+                f"hold pending insider stabilization."
+            )
+        elif xbrl_r < 7.5:
             verdict = "HOLD"
             summary = (
                 f"Institutional interest present, but XBRL profitability/dilution gate ({xbrl_r}/25) "
                 f"warrants patience at Hold."
             )
         elif price_r < 12.0:
-            summary = (
-                f"High smart-money conviction capped by extended price vs. Q-VWAP ({price_r}/25); "
-                f"target pullbacks toward institutional cost basis."
-            )
+            if is_deep_pullback:
+                summary = (
+                    f"High smart-money conviction trading deep below Est. Q-VWAP ({float(pct_vs_quarter_vwap):+.1f}%); "
+                    f"stage entries as price stabilizes."
+                )
+            else:
+                summary = (
+                    f"High smart-money conviction capped by extended price vs. Q-VWAP ({price_r}/25); "
+                    f"target pullbacks toward institutional cost basis."
+                )
         else:
             summary = (
                 f"Constructive accumulation setup ({total_score}/100) near favorable Q-VWAP cost basis ({price_r}/25)."
@@ -3526,6 +3686,9 @@ def compute_actionability_matrix(
             "xbrlQuality": xbrl_r,
             "thesisPersistence": pers_r,
         },
+        "catalystAdj": catalyst_adj,
+        "valuationAdj": round(val_adj, 1),
+        "catalystNotes": catalyst_notes,
         "summary": summary,
         "thesisPersistence": thesis_persistence,
     }
@@ -5386,6 +5549,20 @@ def main() -> None:
     ideal_hu_rets_qe, ideal_hu_met_qe = compute_returns_and_metrics(ideal_hu_nav_qe, qqq_nav, win_indices, rf_ann_arr=rf_ann_arr)
     ideal_hu_rets_lag, ideal_hu_met_lag = compute_returns_and_metrics(ideal_hu_nav_lag, qqq_nav, win_indices, rf_ann_arr=rf_ann_arr)
 
+    signal_backtest = run_signal_cohort_backtest(
+        all_quarters=all_quarters,
+        all_bt_ciks=all_bt_ciks,
+        snaps_by_cik=pit_snapshots["filing_lag"],
+        navs_by_cik=fund_navs["filing_lag"],
+        cal_dates=cal_dates,
+        as_of_date=as_of_date,
+        aligned_prices=aligned_prices,
+        qqq_nav=qqq_nav,
+        ticker_is_tech=ticker_is_tech,
+        excluded_etfs=excluded_etf_tickers,
+        splits_map=splits_map,
+    )
+
     # Step 11: External Public APIs (OHLCV Q-VWAP + SEC XBRL Fundamentals + Nasdaq Market Caps + Elite-50 13D/13G Alerts) & Stock Dossiers
     all_dossier_builders: dict[str, dict[str, Any]] = {}
     for f in funds_out:
@@ -5559,7 +5736,8 @@ def main() -> None:
             })
 
     # Determine prioritized ticker list for XBRL fundamentals batch fetch
-    cand120_tickers = [t for t, _ in ideal_sorted_items[:120]]
+    # Expanded to cover up to 950 Elite/multi-fund stocks so GARP valuations & quality gates are populated broadly
+    cand120_tickers = [t for t, _ in ideal_sorted_items[:150]]
     xbrl_priority_set: set[str] = set(cand120_tickers)
     for mode in MODES:
         for h in top_holdings_out[mode]:
@@ -5569,10 +5747,13 @@ def main() -> None:
             xbrl_priority_set.add(item["ticker"])
     multi_or_elite = sorted(
         [t for t, r in all_dossier_builders.items() if len(r["holders"]) >= 2 or r["eliteHoldersCount"] >= 1],
-        key=lambda t: all_dossier_builders[t]["totalValueUsd"],
+        key=lambda t: (
+            all_dossier_builders[t]["eliteHoldersCount"] >= 1,
+            all_dossier_builders[t]["totalValueUsd"],
+        ),
         reverse=True,
     )
-    for t in multi_or_elite[:250]:
+    for t in multi_or_elite[:950]:
         xbrl_priority_set.add(t)
 
     all_dossier_tickers = sorted(all_dossier_builders.keys())
@@ -5669,6 +5850,8 @@ def main() -> None:
         ref_prices_by_ticker=ref_prices_by_ticker,
     )
 
+    last_cal_idx = max(0, len(cal_dates) - 1)
+
     def _compute_stock_enrichment(t: str) -> dict[str, Any]:
         px_usd = None
         ytd_ret = None
@@ -5716,6 +5899,14 @@ def main() -> None:
                 "rdIntensityPct": xb.get("rdIntensityPct"),
                 "shareDilutionYoYPct": xb.get("shareDilutionYoYPct"),
             }
+        valuation = compute_valuation_metrics(mkt_cap_usd, fundamentals)
+        technicals = compute_pit_technical_metrics(
+            aligned_prices.get(t),
+            qqq_nav,
+            last_cal_idx,
+            ohlcv_series=ohlcv_map.get(t),
+            cal_dates=cal_dates,
+        )
         return {
             "priceUsd": px_usd,
             "stockYtdPct": ytd_ret,
@@ -5724,6 +5915,8 @@ def main() -> None:
             "marketCapTier": mkt_cap_tier,
             **vwap_info,
             "fundamentals": fundamentals,
+            "valuation": valuation if (valuation.get("valuationScore") is not None or valuation.get("ruleOf40") is not None) else None,
+            "technicals": technicals if technicals.get("technicalScore") is not None else None,
         }
 
     enrichment_by_ticker = {t: _compute_stock_enrichment(t) for t in all_dossier_tickers}
@@ -5761,6 +5954,14 @@ def main() -> None:
     for t in all_dossier_tickers:
         rec_b = all_dossier_builders[t]
         enr = enrichment_by_ticker[t]
+        f4_t = form4_map.get(t)
+        als_t = alerts_by_ticker.get(t, [])
+        if f4_t and f4_t.get("avgBuyPriceUsd") and f4_t["avgBuyPriceUsd"] > 0 and enr.get("estQuarterVwap") and enr["estQuarterVwap"] > 0:
+            f4_t["buyPriceVsQuarterVwapPct"] = round(
+                ((float(f4_t["avgBuyPriceUsd"]) / float(enr["estQuarterVwap"])) - 1.0) * 100.0,
+                1,
+            )
+
         enr.update(compute_alpha_decay_metrics(
             ticker=t,
             aligned_prices=aligned_prices,
@@ -5800,17 +6001,28 @@ def main() -> None:
             avg_elite_holding_quarters=enr.get("avgEliteHoldingQuarters"),
             thesis_persistence=thesis_persistence_map.get(t),
             market_cap_usd=enr.get("marketCapUsd"),
+            form4_summary=f4_t,
+            alerts=als_t,
+            valuation=enr.get("valuation"),
         )
         enr["actionability"] = act_m
         enr["actionabilityScore"] = act_m["score"]
         enr["actionVerdict"] = act_m["verdict"]
 
-        f4_t = form4_map.get(t)
-        if f4_t and f4_t.get("avgBuyPriceUsd") and f4_t["avgBuyPriceUsd"] > 0 and enr.get("estQuarterVwap") and enr["estQuarterVwap"] > 0:
-            f4_t["buyPriceVsQuarterVwapPct"] = round(
-                ((float(f4_t["avgBuyPriceUsd"]) / float(enr["estQuarterVwap"])) - 1.0) * 100.0,
-                1,
-            )
+        setup_side = "SELL" if act_m["verdict"] in ("EXIT SIGNAL", "DISTRIBUTION WARNING") else "BUY"
+        enr["tradeSetup"] = build_trade_setup_plan(
+            side=setup_side,
+            price_usd=enr.get("priceUsd"),
+            est_quarter_vwap=enr.get("estQuarterVwap"),
+            quarter_low=enr.get("quarterLow"),
+            quarter_high=enr.get("quarterHigh"),
+            technicals=enr.get("technicals"),
+            valuation=enr.get("valuation"),
+            fundamentals=enr.get("fundamentals"),
+            market_cap_tier=enr.get("marketCapTier"),
+            buy_conviction_score=act_m["score"],
+            exit_urgency_score=max(45.0, 100.0 - act_m["score"]),
+        )
 
         conv_sig = compute_dual_conviction_signal(
             ticker=t,
@@ -5818,7 +6030,7 @@ def main() -> None:
             sector=rec_b["sector"] or "Other",
             sub_sector=classify_sub_sector(rec_b["sector"] or "Other", rec_b["industry"], rec_b["isTechTmt"]),
             form4_summary=f4_t,
-            alerts=alerts_by_ticker.get(t, []),
+            alerts=als_t,
             price_usd=enr.get("priceUsd"),
             est_quarter_vwap=enr.get("estQuarterVwap"),
             pct_vs_quarter_vwap=enr.get("pctVsQuarterVwap"),
@@ -5872,6 +6084,17 @@ def main() -> None:
         reverse=True,
     )
 
+    # Build Canonical High-Upside Buy & High-Conviction Sell Trade Ideas Desk
+    trade_ideas = build_trade_ideas_desk(
+        all_dossier_builders=all_dossier_builders,
+        enrichment_by_ticker=enrichment_by_ticker,
+        fund_skill_by_cik=fund_skill_by_cik,
+        alerts_by_ticker=alerts_by_ticker,
+        as_of_date=as_of_date,
+        latest_quarter_label=latest_q_overall,
+        classify_sub_sector_fn=classify_sub_sector,
+    )
+
     form4_summary_out: dict[str, dict[str, Any]] = {}
     for tk, f4 in form4_map.items():
         if f4.get("openMarketBuyCount", 0) > 0 or f4.get("discretionarySellValueUsd", 0) > 0:
@@ -5896,9 +6119,7 @@ def main() -> None:
         "actionVerdict",
     )
 
-    # Final Actionability- & Fundamentals-aligned Ideal Portfolio pass: ensures 0% EXIT SIGNAL
-    # weight, damps DISTRIBUTION WARNING, applies asymmetric 63d downside semi-deviation + SEC XBRL
-    # Fundamental Quality Override, and computes both Balanced Compounder and High-Upside Growth scores.
+    # Final Actionability-, Catalyst-, Valuation- & RS-aligned Ideal Portfolio pass:
     actionability_by_ticker = {
         t_k: enr_v["actionability"]
         for t_k, enr_v in enrichment_by_ticker.items()
@@ -5908,6 +6129,16 @@ def main() -> None:
         t_k: enr_v["fundamentals"]
         for t_k, enr_v in enrichment_by_ticker.items()
         if enr_v.get("fundamentals")
+    }
+    valuation_by_ticker = {
+        t_k: enr_v["valuation"]
+        for t_k, enr_v in enrichment_by_ticker.items()
+        if enr_v.get("valuation")
+    }
+    technicals_by_ticker = {
+        t_k: enr_v["technicals"]
+        for t_k, enr_v in enrichment_by_ticker.items()
+        if enr_v.get("technicals")
     }
     ideal_weights, ideal_stock_agg, ideal_sorted_items = compute_ideal_portfolio_weights(
         ideal_pool_funds,
@@ -5927,6 +6158,11 @@ def main() -> None:
         subsector_cap_pct=IDEAL_MAX_SUBSECTOR_CAP_PCT,
         fundamentals_by_ticker=fundamentals_by_ticker,
         risk_style="balanced",
+        qqq_nav=qqq_nav,
+        form4_by_ticker=form4_map,
+        alerts_by_ticker=alerts_by_ticker,
+        valuation_by_ticker=valuation_by_ticker,
+        technicals_by_ticker=technicals_by_ticker,
     )
 
     # Build Ideal Portfolio Top-40 positions AND Top-80 candidatePool (union of active Balanced
@@ -6207,6 +6443,9 @@ def main() -> None:
         enr = enrichment_by_ticker.get(t) or _compute_stock_enrichment(t)
         tp_t = thesis_persistence_map.get(t)
         f4_t = form4_map.get(t)
+        act_t = enr.get("actionability") or {}
+        val_t = enr.get("valuation") or {}
+        tech_t = enr.get("technicals") or {}
         sec = rec["sector"] or "Other"
         sub_sec = classify_sub_sector(sec, rec["industry"], rec["isTechTmt"])
         sh_id = stock_shard_id(t)
@@ -6218,9 +6457,11 @@ def main() -> None:
             "subSector": sub_sec,
             "shard": sh_id,
             "priceUsd": enr["priceUsd"],
+            "marketCapUsd": enr["marketCapUsd"],
             "marketCapTier": enr["marketCapTier"],
             "holderCount": h_cnt,
             "eliteHoldersCount": el_cnt,
+            "netEstFlowUsd": round(rec["netEstFlowUsd"], 2),
             "signalVerdict": verdict,
             "entryZoneStatus": enr["entryZoneStatus"],
             "pctVsQuarterVwap": enr["pctVsQuarterVwap"],
@@ -6234,10 +6475,20 @@ def main() -> None:
             "alphaDecayStatus": enr.get("alphaDecayStatus"),
             "actionabilityScore": enr.get("actionabilityScore"),
             "actionVerdict": enr.get("actionVerdict"),
+            "actionPillars": act_t.get("pillars"),
+            "actionCatalystAdj": act_t.get("catalystAdj"),
+            "actionValuationAdj": act_t.get("valuationAdj"),
+            "priceToSales": val_t.get("priceToSales"),
+            "priceToFcf": val_t.get("priceToFcf"),
+            "ruleOf40": val_t.get("ruleOf40"),
+            "valuationLabel": val_t.get("valuationLabel"),
+            "rs3mVsQqqPct": tech_t.get("rs3mVsQqqPct"),
+            "trendStage": tech_t.get("trendStage"),
             "consecutiveNetBuyQuarters": tp_t["consecutiveNetBuyQuarters"] if tp_t else None,
             "consecutiveNetSellQuarters": tp_t["consecutiveNetSellQuarters"] if tp_t else None,
             "insiderSignalLabel": enr.get("insiderSignalLabel"),
             "insiderBuyValueUsd": f4_t["totalBuyValueUsd"] if f4_t and f4_t["totalBuyValueUsd"] > 0 else None,
+            "insiderSellValueUsd": f4_t["discretionarySellValueUsd"] if f4_t and f4_t.get("discretionarySellValueUsd", 0) > 0 else None,
             "insiderBuyersCount": f4_t["distinctBuyersCount"] if f4_t and f4_t["distinctBuyersCount"] > 0 else None,
             "convergenceScore": enr.get("convergenceScore"),
             "convergenceTier": enr.get("convergenceTier"),
@@ -6262,6 +6513,9 @@ def main() -> None:
             "pctVsQuarterVwap": enr["pctVsQuarterVwap"],
             "entryZoneStatus": enr["entryZoneStatus"],
             "fundamentals": enr["fundamentals"],
+            "valuation": enr.get("valuation"),
+            "technicals": enr.get("technicals"),
+            "tradeSetup": enr.get("tradeSetup"),
             "signalVerdict": verdict,
             "idealPortfolioRank": ideal_rank_map.get(t),
             "idealWeightPct": ideal_w_by_t.get(t),
@@ -6354,6 +6608,8 @@ def main() -> None:
         "midQuarterAlertsCount": len(midquarter_alerts),
         "form4ClusterBuysCount": form4_cluster_cnt,
         "dualConvictionCount": len(dual_conviction_signals),
+        "tradeIdeasBuysCount": len(trade_ideas.get("topBuys") or []),
+        "tradeIdeasSellsCount": len(trade_ideas.get("topSells") or []),
     })
 
     now_dt = datetime.now(timezone.utc)
@@ -6381,7 +6637,7 @@ def main() -> None:
             "riskFreeLatestPct": round(float(rf_ann_arr[-1]), 2),
             "dataSources": [
                 "SEC EDGAR Form 13F Bulk Data Sets (2021-Present), EFTS & 13F-HR / 13F-HR/A Filings",
-                "SEC EDGAR Form 4 / 4/A Open-Market ('P') Insider Filings & Schedule 13D/13G Item 4 Submissions",
+                "SEC EDGAR Form 4 / 4/A Open-Market ('P') & Discretionary ('S') Insider Filings & Schedule 13D/13G Item 4",
                 "SEC EDGAR XBRL CompanyFacts & SEC Submissions Ownership Metadata",
                 "OpenFIGI CUSIP Security Master",
                 "Nasdaq Stock Screener Market Caps (~7,200 US Equities & ADRs)",
@@ -6396,6 +6652,8 @@ def main() -> None:
         "topHoldings": top_holdings_out,
         "signalScreener": signal_screener,
         "idealPortfolio": ideal_portfolio_data,
+        "tradeIdeas": trade_ideas,
+        "signalBacktest": signal_backtest,
         "fundUpdates": updates_summary_out,
         "updatesOverview": updates_overview,
         "midQuarterAlerts": midquarter_alerts[:40],
@@ -6447,13 +6705,14 @@ def main() -> None:
         f"{funnel_counts['qualifiedFundsCount']} verified ({len(lb_funds)} Leaderboard Eligible, {len(elite50_ciks)} Elite 50)"
     )
     print(
-        f"Indexed Stocks: {len(stocks_index)} | Mid-Quarter 13D/13G Alerts: {len(midquarter_alerts)} | "
+        f"Indexed Stocks: {len(stocks_index)} | Trade Ideas: {len(trade_ideas.get('topBuys') or [])} Buys / "
+        f"{len(trade_ideas.get('topSells') or [])} Sells | Mid-Quarter 13D/13G Alerts: {len(midquarter_alerts)} | "
         f"Form 4 Active: {len(form4_summary_out)} ({form4_cluster_cnt} clusters) | "
         f"Dual-Conviction Signals: {len(dual_conviction_signals)} | Fund Updates: {len(fund_updates_out)}"
     )
     print(
         f"Ideal Portfolio: {len(ideal_positions)} names (+{len(ideal_candidate_pool)} pool) | "
-        f"TTM QE Return: {ideal_rets_qe['TTM']}% | TTM 45d-Lag Return: {ideal_rets_lag['TTM']}% | "
+        f"Balanced Lag TTM: {ideal_rets_lag['TTM']}% | High-Upside Lag TTM: {ideal_hu_rets_lag['TTM']}% | "
         f"QQQ TTM: {benchmarks['QQQ']['returns']['TTM']}%"
     )
 
@@ -6488,6 +6747,8 @@ def emit_data_artifacts(
             "rankedUnionCiks",
             "topHoldings",
             "idealPortfolio",
+            "tradeIdeas",
+            "signalBacktest",
             "updatesOverview",
             "midQuarterAlerts",
             "dualConvictionSignals",
